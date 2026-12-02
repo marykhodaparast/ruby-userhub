@@ -24,7 +24,7 @@ enable :sessions
 
 set :host_authorization, {
   permitted_hosts: [
-    "ruby-userhub-d63b5.containers.snapdeploy.app",
+    "ruby-userhub.dockhosting.cloud",
     "localhost",
     "127.0.0.1"
   ]
