@@ -26,7 +26,8 @@ set :host_authorization, {
   permitted_hosts: [
     "ruby-userhub.dockhosting.cloud",
     "localhost",
-    "127.0.0.1"
+    "127.0.0.1",
+    "0.0.0.0"
   ]
 }
 
@@ -373,56 +374,96 @@ post "/assistant" do
     return erb :assistant
   end
 
-  begin
-    uri = URI("http://127.0.0.1:8080/v1/chat/completions")
-    http = Net::HTTP.new(uri.host, uri.port)
-    http.open_timeout = 3
-    http.read_timeout = 90
+  
+begin
+  api_key = ENV["GEMINI_API_KEY"].to_s.strip
 
-    request = Net::HTTP::Post.new(uri)
-    request["Content-Type"] = "application/json"
+  raise "GEMINI_API_KEY is missing" if api_key.empty?
 
-    request.body = {
-      model: "local-model",
-      temperature: 0,
-      max_tokens: 150,
-      messages: [
-        {
-          role: "system",
-          content: <<~PROMPT
-            Classify the user's question about a user registration database.
-            Return ONLY one JSON object with these keys:
-            intent, limit, domain.
-            Allowed intents: user_stats, recent_users,
-            users_by_domain, unknown.
-            Use user_stats for total registered users or Gmail counts.
-            Use recent_users for recently registered users.
-            Use users_by_domain for users whose email ends with a domain.
-            For recent_users, set limit to the requested number, default 5.
-            For users_by_domain, set domain to the requested email domain.
-            Otherwise use unknown.
-            Never return SQL or extra text.
-            Example: {"intent":"recent_users","limit":5,"domain":""}
-          PROMPT
-        },
-        { role: "user", content: @question }
+  model = ENV.fetch("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+  uri = URI(
+    "https://generativelanguage.googleapis.com/v1beta/models/#{model}:generateContent"
+  )
+
+  system_prompt = <<~PROMPT
+    Classify the user's question about a user registration database.
+
+    Return ONLY one JSON object with these keys:
+    intent, limit, domain.
+
+    Allowed intents:
+    user_stats, recent_users, users_by_domain, unknown.
+
+    Use user_stats for total registered users or Gmail counts.
+    Use recent_users for recently registered users.
+    Use users_by_domain for users whose email ends with a domain.
+
+    For recent_users, set limit to the requested number, default 5.
+    For users_by_domain, set domain to the requested email domain.
+    Otherwise use unknown.
+
+    Never return SQL or extra text.
+
+    Example:
+    {"intent":"recent_users","limit":5,"domain":""}
+  PROMPT
+
+  request = Net::HTTP::Post.new(uri)
+  request["Content-Type"] = "application/json"
+  request["x-goog-api-key"] = api_key
+
+  request.body = {
+    "systemInstruction" => {
+      "parts" => [
+        { "text" => system_prompt }
       ]
-    }.to_json
+    },
+    "contents" => [
+      {
+        "role" => "user",
+        "parts" => [
+          { "text" => @question }
+        ]
+      }
+    ],
+    "generationConfig" => {
+      "temperature" => 0,
+      "maxOutputTokens" => 150,
+      "responseMimeType" => "application/json"
+    }
+  }.to_json
 
-    response = http.request(request)
-    raise "Local model request failed" unless response.is_a?(Net::HTTPSuccess)
+  response = Net::HTTP.start(
+    uri.hostname,
+    uri.port,
+    use_ssl: true,
+    open_timeout: 10,
+    read_timeout: 60
+  ) do |http|
+    http.request(request)
+  end
 
-    response_json = JSON.parse(response.body)
-    raw = response_json.dig("choices", 0, "message", "content").to_s
+  unless response.is_a?(Net::HTTPSuccess)
+    raise "Gemini API error (HTTP #{response.code}): #{response.body}"
+  end
 
-    start_index = raw.index("{")
-    end_index = raw.rindex("}")
-    json_text = raw[start_index..end_index] if start_index && end_index
+  response_json = JSON.parse(response.body)
 
-    raise "Invalid model response" unless json_text
+  raw = response_json
+    .dig("candidates", 0, "content", "parts")
+    &.filter_map { |part| part["text"] }
+    &.join
 
-    decision = JSON.parse(json_text)
-    intent = decision["intent"]
+  raise "Empty Gemini response" if raw.to_s.strip.empty?
+
+  decision = JSON.parse(raw)
+  intent = decision["intent"]
+
+  unless %w[user_stats recent_users users_by_domain unknown].include?(intent)
+    raise "Invalid assistant intent"
+  end
+
 
     case intent
     when "user_stats"
@@ -495,10 +536,10 @@ post "/assistant" do
       @answer = "I can answer questions about total users, Gmail addresses, recent registrations, and email domains. Try: How many users are registered?"
     end
 
-  rescue StandardError => e
+rescue StandardError => e
     warn "Assistant error: #{e.class}: #{e.message}"
-    @answer = "Sorry, I couldn't process that question. Make sure the local AI model is running, then try again."
-  end
+    @answer = "Sorry, the AI assistant is temporarily unavailable. Please try again."
+end
 
   erb :assistant
 end
