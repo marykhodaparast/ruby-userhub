@@ -1,6 +1,6 @@
 
 require "sinatra"
-require "sqlite3"
+require "pg"
 require "bcrypt"
 require "securerandom"
 require "rack/utils"
@@ -30,38 +30,40 @@ set :host_authorization, {
   ]
 }
 
-
-DB_PATH = File.expand_path("userhub.sqlite3", __dir__)
-
+# PostgreSQL database connection.
 def database
-  db = SQLite3::Database.new(DB_PATH)
-  db.results_as_hash = true
-  db
+  PG.connect(ENV.fetch("DATABASE_URL"))
 end
 
-# Create the database table when the application starts.
+# Create the users table when the application starts.
 db = database
-db.execute <<~SQL
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    password_hash TEXT NOT NULL,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  )
-SQL
-db.close
+
+begin
+  db.exec(<<~SQL)
+    CREATE TABLE IF NOT EXISTS users (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT NOT NULL,
+      email TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    )
+  SQL
+ensure
+  db.close
+end
 
 helpers do
   def require_api_login!
-  unless current_user
-    content_type :json
-    halt 401, { error: "Authentication required" }.to_json
+    unless current_user
+      content_type :json
+      halt 401, { error: "Authentication required" }.to_json
+    end
   end
-end
+
   def csrf_token
-     session[:csrf_token] ||= SecureRandom.hex(32)
+    session[:csrf_token] ||= SecureRandom.hex(32)
   end
+
   def h(value)
     Rack::Utils.escape_html(value.to_s)
   end
@@ -70,12 +72,17 @@ end
     return nil unless session[:user_id]
 
     db = database
-    user = db.get_first_row(
-      "SELECT id, name, email, created_at FROM users WHERE id = ?",
-      session[:user_id]
-    )
-    db.close
-    user
+
+    begin
+      result = db.exec_params(
+        "SELECT id, name, email, created_at FROM users WHERE id = $1",
+        [session[:user_id]]
+      )
+
+      result.first
+    ensure
+      db.close
+    end
   end
 
   def require_login!
@@ -89,7 +96,6 @@ end
     session[type] = message
   end
 end
-
 
 before do
   if request.post?
@@ -151,22 +157,31 @@ post "/register" do
 
   password_hash = BCrypt::Password.create(password)
 
+  db = nil
+
   begin
     db = database
-    db.execute(
-      "INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)",
+
+    result = db.exec_params(
+      "INSERT INTO users (name, email, password_hash)
+       VALUES ($1, $2, $3)
+       RETURNING id",
       [name, email, password_hash.to_s]
     )
-    user_id = db.last_insert_row_id
-    db.close
+
+    user_id = result.first["id"].to_i
 
     session.clear
     session[:user_id] = user_id
+
     redirect "/dashboard"
-  rescue SQLite3::ConstraintException
-    db&.close
+
+  rescue PG::UniqueViolation
     @error = "An account with this email already exists."
     erb :register
+
+  ensure
+    db&.close unless db&.finished?
   end
 end
 
@@ -180,15 +195,23 @@ post "/login" do
   password = params[:password].to_s
 
   db = database
-  user = db.get_first_row(
-    "SELECT id, name, email, password_hash FROM users WHERE email = ?",
-    email
-  )
-  db.close
+
+  begin
+    result = db.exec_params(
+      "SELECT id, name, email, password_hash
+       FROM users
+       WHERE email = $1",
+      [email]
+    )
+
+    user = result.first
+  ensure
+    db.close
+  end
 
   if user && BCrypt::Password.new(user["password_hash"]) == password
     session.clear
-    session[:user_id] = user["id"]
+    session[:user_id] = user["id"].to_i
     redirect "/dashboard"
   else
     @error = "Invalid email or password."
@@ -201,8 +224,13 @@ get "/dashboard" do
   @current_user = current_user
 
   db = database
-  @user_count = db.get_first_value("SELECT COUNT(*) FROM users")
-  db.close
+
+  begin
+    result = db.exec("SELECT COUNT(*) AS count FROM users")
+    @user_count = result.first["count"].to_i
+  ensure
+    db.close
+  end
 
   erb :dashboard
 end
@@ -212,7 +240,6 @@ post "/logout" do
   redirect "/login"
 end
 
-
 # API: Get aggregate user statistics.
 get "/api/users/stats" do
   require_api_login!
@@ -221,14 +248,15 @@ get "/api/users/stats" do
   db = database
 
   begin
-    total_users = db.get_first_value(
-      "SELECT COUNT(*) FROM users"
-    )
+    total_users = db.exec(
+      "SELECT COUNT(*) AS count FROM users"
+    ).first["count"].to_i
 
-    gmail_users = db.get_first_value(
-      "SELECT COUNT(*) FROM users WHERE LOWER(email) LIKE ?",
-      "%@gmail.com"
-    )
+    gmail_users = db.exec_params(
+      "SELECT COUNT(*) AS count FROM users
+       WHERE LOWER(email) LIKE $1",
+      ["%@gmail.com"]
+    ).first["count"].to_i
 
     {
       total_users: total_users,
@@ -250,19 +278,21 @@ get "/api/users/recent" do
   db = database
 
   begin
-    users = db.execute(
+    result = db.exec_params(
       "SELECT id, name, email, created_at
        FROM users
        ORDER BY created_at DESC, id DESC
-       LIMIT ?",
-      limit
+       LIMIT $1",
+      [limit]
     )
+
+    users = result.to_a
 
     {
       count: users.length,
       users: users.map do |user|
         {
-          id: user["id"],
+          id: user["id"].to_i,
           name: user["name"],
           email: user["email"],
           created_at: user["created_at"]
@@ -288,20 +318,22 @@ get "/api/users/by-domain" do
   db = database
 
   begin
-    users = db.execute(
+    result = db.exec_params(
       "SELECT id, name, email, created_at
        FROM users
-       WHERE LOWER(email) LIKE ?
+       WHERE LOWER(email) LIKE $1
        ORDER BY id DESC",
-      "%@#{domain}"
+      ["%@#{domain}"]
     )
+
+    users = result.to_a
 
     {
       domain: domain,
       count: users.length,
       users: users.map do |user|
         {
-          id: user["id"],
+          id: user["id"].to_i,
           name: user["name"],
           email: user["email"],
           created_at: user["created_at"]
@@ -313,13 +345,14 @@ get "/api/users/by-domain" do
   end
 end
 
-
 # AI-powered natural-language questions about registered users.
 get "/assistant" do
   require_login!
+
   @question = nil
   @answer = nil
   @users = []
+
   erb :assistant
 end
 
@@ -341,7 +374,6 @@ post "/assistant" do
   end
 
   begin
-    # Ask the local model to classify the question.
     uri = URI("http://127.0.0.1:8080/v1/chat/completions")
     http = Net::HTTP.new(uri.host, uri.port)
     http.open_timeout = 3
@@ -349,6 +381,7 @@ post "/assistant" do
 
     request = Net::HTTP::Post.new(uri)
     request["Content-Type"] = "application/json"
+
     request.body = {
       model: "local-model",
       temperature: 0,
@@ -381,7 +414,11 @@ post "/assistant" do
 
     response_json = JSON.parse(response.body)
     raw = response_json.dig("choices", 0, "message", "content").to_s
-    json_text = raw[raw.index("{")..raw.rindex("}")]
+
+    start_index = raw.index("{")
+    end_index = raw.rindex("}")
+    json_text = raw[start_index..end_index] if start_index && end_index
+
     raise "Invalid model response" unless json_text
 
     decision = JSON.parse(json_text)
@@ -390,12 +427,18 @@ post "/assistant" do
     case intent
     when "user_stats"
       db = database
+
       begin
-        total = db.get_first_value("SELECT COUNT(*) FROM users")
-        gmail = db.get_first_value(
-          "SELECT COUNT(*) FROM users WHERE LOWER(email) LIKE ?",
-          "%@gmail.com"
-        )
+        total = db.exec(
+          "SELECT COUNT(*) AS count FROM users"
+        ).first["count"].to_i
+
+        gmail = db.exec_params(
+          "SELECT COUNT(*) AS count FROM users
+           WHERE LOWER(email) LIKE $1",
+          ["%@gmail.com"]
+        ).first["count"].to_i
+
         @answer = "There are #{total} registered users. #{gmail} have Gmail addresses."
       ensure
         db.close
@@ -407,13 +450,18 @@ post "/assistant" do
       limit = [[limit, 1].max, 20].min
 
       db = database
+
       begin
-        @users = db.execute(
-          "SELECT name, email, created_at FROM users
-           ORDER BY created_at DESC, id DESC LIMIT ?",
-          limit
+        result = db.exec_params(
+          "SELECT name, email, created_at
+           FROM users
+           ORDER BY created_at DESC, id DESC
+           LIMIT $1",
+          [limit]
         )
-        @answer = "Here are the #{ @users.length } most recently registered users."
+
+        @users = result.to_a
+        @answer = "Here are #{@users.length} most recently registered users."
       ensure
         db.close
       end
@@ -427,13 +475,17 @@ post "/assistant" do
       end
 
       db = database
+
       begin
-        @users = db.execute(
-          "SELECT name, email, created_at FROM users
-           WHERE LOWER(email) LIKE ?
+        result = db.exec_params(
+          "SELECT name, email, created_at
+           FROM users
+           WHERE LOWER(email) LIKE $1
            ORDER BY id DESC",
-          "%@#{domain}"
+          ["%@#{domain}"]
         )
+
+        @users = result.to_a
         @answer = "Found #{@users.length} users with email addresses at #{domain}."
       ensure
         db.close
@@ -450,7 +502,6 @@ post "/assistant" do
 
   erb :assistant
 end
-
 
 not_found do
   "Page not found"
