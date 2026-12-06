@@ -151,11 +151,6 @@ post "/register" do
     return erb :register
   end
 
-  if password.length < 8
-    @error = "Password must contain at least 8 characters."
-    return erb :register
-  end
-
   password_hash = BCrypt::Password.create(password)
 
   db = nil
